@@ -17,8 +17,8 @@ import (
 	"github.com/ava-labs/avalanchego/utils/constants"
 	"github.com/ava-labs/avalanchego/utils/crypto/secp256k1"
 	"github.com/ava-labs/avalanchego/utils/units"
+	"github.com/ava-labs/avalanchego/vms/platformvm/platform"
 	"github.com/ava-labs/avalanchego/vms/platformvm/signer"
-	"github.com/ava-labs/avalanchego/vms/platformvm/txs"
 	"github.com/ava-labs/avalanchego/vms/secp256k1fx"
 	"github.com/ava-labs/avalanchego/wallet/subnet/primary"
 	dcrsecp "github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -100,7 +100,11 @@ func main() {
 	flag.Float64Var(&balanceAVAX, "validator-balance", 1.0, "Initial balance per validator in AVAX (supports decimals, e.g., 0.1)")
 	flag.BoolVar(&deployValidatorManager, "deploy-validator-manager", false, "Deploy ValidatorManager contracts (requires forge)")
 	flag.StringVar(&managerType, "manager-type", "poa", "Validator manager type: poa, native-staking, erc20-staking")
+	/**
+	* Path to the Avalanche Interchain Messaging (ICM, formerly Teleporter).  ICM is used for interchain communication.
+	 */
 	flag.StringVar(&contractsPath, "contracts-path", "", "Path to icm-contracts repository (or set ICM_CONTRACTS_PATH)")
+
 	flag.StringVar(&glacierAPIKey, "glacier-api-key", "", "Glacier API key for signature aggregation (or set GLACIER_API_KEY env)")
 	flag.BoolVar(&useLocalSigAgg, "local-sig-agg", false, "Use local signature-aggregator instead of Glacier API (for private L1s)")
 	flag.StringVar(&sigAggURL, "sig-agg-url", "", "URL of running signature-aggregator (e.g., http://localhost:8080)")
@@ -231,12 +235,25 @@ func run() error {
 	subnetID := subnetTx.ID()
 	fmt.Printf("  Subnet ID: %s\n", subnetID)
 
-	// Re-sync wallet with subnet (use public API)
-	wallet, err = primary.MakePWallet(ctx, walletURI, kc, primary.WalletConfig{
-		SubnetIDs: []ids.ID{subnetID},
-	})
-	if err != nil {
-		return fmt.Errorf("failed to re-sync wallet: %w", err)
+	/**
+	Re-sync (i.e re-fetches P-Chain state) wallet with subnet (use public API).  Immediately after IssueCreateSubnetTx,
+	the code calls MakePWallet.  This P-state sync can fail as we are querying P-Chain state immediately, not allowing P-chain state to materialize.
+
+	For best practice, we are going to perform retries with exponential backoff.
+	*/
+	for attempt := 1; attempt <= 10; attempt++ {
+		wallet, err = primary.MakePWallet(ctx, walletURI, kc, primary.WalletConfig{
+			SubnetIDs: []ids.ID{subnetID},
+		})
+		if err == nil {
+			break
+		}
+		if attempt == 10 {
+			return fmt.Errorf("failed to re-sync wallet after creating subnet %s: %w", subnetID, err)
+		}
+
+		fmt.Printf("  Wallet re-sync attempt %d failed; retrying...\n", attempt)
+		time.Sleep(2 * time.Second)
 	}
 
 	// Create chain
@@ -258,7 +275,10 @@ func run() error {
 	var managerAddress []byte
 	var vmDeployment *ValidatorManagerDeployment
 
-	// If genesis proxy address is provided, use it as the manager address
+	// If genesis proxy address is provided, use it as the manager address.
+	// If using Builder Hub to generate genesis.json and you enabled “Transparent Upgradable Proxy” option,
+	// you are pre deploying the validator proxy as part of genesis.
+	// The default proxy address defined within the config file is "0xfacade0000000000000000000000000000000000".
 	if genesisProxyAddress != "" {
 		fmt.Println("[4/N] Using genesis proxy address as ValidatorManager...")
 		// Parse the address
@@ -337,7 +357,7 @@ func run() error {
 	// Gather validator info and convert to L1
 	fmt.Println("  Gathering validator info...")
 
-	validators := make([]*txs.ConvertSubnetToL1Validator, 0, len(nodeURIs))
+	validators := make([]*platform.ConvertSubnetToL1Validator, 0, len(nodeURIs))
 	nodeIDs := make([]ids.NodeID, 0, len(nodeURIs))
 	nodePoPs := make([]*signer.ProofOfPossession, 0, len(nodeURIs))
 	weights := make([]uint64, 0, len(nodeURIs))
@@ -351,7 +371,7 @@ func run() error {
 		fmt.Printf("    Node %d: %s\n", i+1, nodeID)
 
 		weight := units.Schmeckle
-		validators = append(validators, &txs.ConvertSubnetToL1Validator{
+		validators = append(validators, &platform.ConvertSubnetToL1Validator{
 			NodeID:  nodeID.Bytes(),
 			Weight:  weight,
 			Balance: uint64(balanceAVAX * float64(units.Avax)),
